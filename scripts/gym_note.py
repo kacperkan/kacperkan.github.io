@@ -54,6 +54,7 @@ CONFIG_DIR = Path.home() / ".config" / "gym-note"
 QUEUE_PATH = CONFIG_DIR / "queue.json"
 LOG_PATH = CONFIG_DIR / "sync.log"
 SYNC_PATH = CONFIG_DIR / "last-sync.json"
+APPROVED_PATH = CONFIG_DIR / "approved-sources.json"
 LAUNCHD_LABEL = "io.github.kacperkan.gym-note"
 LAUNCHD_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 LAUNCHD_INTERVAL_SECONDS = 1800
@@ -276,7 +277,105 @@ def source_for(tab, date):
     return {"spreadsheet_id": tab["spreadsheet_id"], "sheet_id": tab["sheetId"], "workout_date": date.isoformat()}
 
 
-def select_source(tab, rows, sources, legacy, letter, target=None):
+def load_approved_sources():
+    if not APPROVED_PATH.exists():
+        return set()
+    try:
+        data = json.loads(APPROVED_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"invalid {APPROVED_PATH.name}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
+        raise ValueError(f"invalid {APPROVED_PATH.name}")
+    approved = set()
+    for entry in data["sources"]:
+        if not isinstance(entry, dict) or set(entry) != {"spreadsheet_id", "sheet_id", "letter"}:
+            raise ValueError(f"invalid {APPROVED_PATH.name}")
+        if not isinstance(entry["spreadsheet_id"], str) or not entry["spreadsheet_id"] or type(entry["sheet_id"]) is not int or entry["letter"] not in LETTERS:
+            raise ValueError(f"invalid {APPROVED_PATH.name}")
+        approved.add((entry["spreadsheet_id"], entry["sheet_id"], entry["letter"]))
+    return approved
+
+
+def collect_approval_entries(tabs, values, sources):
+    entries = []
+    lines = []
+    for letter in LETTERS:
+        pos = find_tab_pos(tabs, letter)
+        if pos is None:
+            raise ValueError(f"no unique matching tab for {letter}")
+        tab = tabs[pos]
+        if any(key[:2] == (tab["spreadsheet_id"], tab["sheetId"]) and not path.parent.name.endswith(f" {letter}") for key, path in sources.items()):
+            raise ValueError(f"{letter}: source tab assigned to a different note letter")
+        entries.append({"spreadsheet_id": tab["spreadsheet_id"], "sheet_id": tab["sheetId"], "letter": letter})
+        row_dates = []
+        rows = values[tab["sheetId"]]
+        for i in range(1, len(rows)):
+            try:
+                d = sheet_date(rows, i)
+            except ValueError:
+                d = None
+            if d is not None:
+                row_dates.append(d.isoformat())
+        lines.append(f"{letter}: {tab['title']} (sheetId={tab['sheetId']}, dates={', '.join(row_dates) or 'none'})")
+    return entries, lines
+
+
+def save_approved_sources(entries):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    APPROVED_PATH.write_text(json.dumps({"sources": entries, "updated_at": datetime.datetime.now().isoformat(timespec="seconds")}, indent=2) + "\n", encoding="utf-8")
+    return {(entry["spreadsheet_id"], entry["sheet_id"], entry["letter"]) for entry in entries}
+
+
+def approve_sources(creds_path, url=None):
+    creds = get_credentials(creds_path)
+    tabs, values, _ = fetch_spreadsheet_tabs(creds, url)
+    try:
+        sources, _ = note_sources()
+        entries, lines = collect_approval_entries(tabs, values, sources)
+    except ValueError as exc:
+        die(str(exc))
+    save_approved_sources(entries)
+    for line in lines:
+        print(f"approved {line}")
+    print(f"saved {APPROVED_PATH}")
+
+
+def maybe_prompt_approval(tabs, values, sources, legacy, approved, letters=LETTERS):
+    if not sys.stdin.isatty():
+        return approved
+    needs_approval = False
+    for letter in letters:
+        pos = find_tab_pos(tabs, letter)
+        if pos is None:
+            continue
+        tab = tabs[pos]
+        bound = any(key[:2] == (tab["spreadsheet_id"], tab["sheetId"]) for key in sources)
+        is_approved = (tab["spreadsheet_id"], tab["sheetId"], letter) in approved
+        has_history = any(path.parent.name.endswith(f" {letter}") for path in sources.values()) or any(path.parent.name.endswith(f" {letter}") for path in legacy)
+        if not bound and not is_approved and has_history:
+            needs_approval = True
+            break
+    if not needs_approval:
+        return approved
+    try:
+        entries, lines = collect_approval_entries(tabs, values, sources)
+    except ValueError:
+        return approved
+    print("new workbook/tab detected:")
+    for line in lines:
+        print(f"  {line}")
+    try:
+        answer = input("Approve this spreadsheet for a new cycle? [y/N] ").strip().lower()
+    except EOFError:
+        return approved
+    if answer not in ("y", "yes"):
+        return approved
+    saved = save_approved_sources(entries)
+    print(f"saved {APPROVED_PATH}")
+    return saved
+
+
+def select_source(tab, rows, sources, legacy, letter, target=None, approved=()):
     groups = group_columns_for_rows(rows)
     candidates = []
     dates = set()
@@ -295,21 +394,24 @@ def select_source(tab, rows, sources, legacy, letter, target=None):
         dates.add(date)
         candidates.append((i, source_for(tab, date)))
     bound = {key: path for key, path in sources.items() if key[:2] == (tab["spreadsheet_id"], tab["sheetId"])}
+    is_approved = (tab["spreadsheet_id"], tab["sheetId"], letter) in approved
     missing = [key[2] for key in bound if datetime.date.fromisoformat(key[2]) not in dates]
     if missing:
         raise ValueError(f"{letter}: imported dates disappeared/changed: {', '.join(missing)}; resolve source mapping explicitly")
     if any(not path.parent.name.endswith(f" {letter}") for path in bound.values()):
         raise ValueError(f"{letter}: source tab assigned to a different note letter")
-    if not bound and any(path.parent.name.endswith(f" {letter}") for path in sources.values()):
-        raise ValueError(f"{letter}: workbook/tab changed; approve source mapping before import")
+    if not bound and not is_approved and any(path.parent.name.endswith(f" {letter}") for path in sources.values()):
+        raise ValueError(f"{letter}: workbook/tab changed; approve source mapping before import (pixi run gym-approve)")
     related_legacy = [p for p in legacy if p.parent.name.endswith(f" {letter}")]
     if related_legacy:
-        if not bound:
+        if not bound and not is_approved:
             raise ValueError(f"{letter}: unmapped history/new workbook; approve source mapping before import ({related_legacy[-1]})")
-        first_plan = min(path.parent.name[:10] for path in bound.values())
-        unresolved = [p for p in related_legacy if p.parent.name[:10] >= first_plan]
-        if unresolved:
-            raise ValueError(f"{letter}: unresolved historical mapping: {unresolved[0]}")
+        mapped_plans = [path.parent.name[:10] for path in (bound.values() if bound else sources.values()) if path.parent.name.endswith(f" {letter}")]
+        if mapped_plans:
+            first_plan = min(mapped_plans)
+            unresolved = [p for p in related_legacy if p.parent.name[:10] >= first_plan]
+            if unresolved:
+                raise ValueError(f"{letter}: unresolved historical mapping: {unresolved[0]}")
     if target is not None:
         assigned = next((key for key, path in bound.items() if path == target), None)
         if assigned is not None:
@@ -646,11 +748,14 @@ def sync_queue(creds_path, push=True):
     messages = []
     try:
         sources, legacy = note_sources()
+        approved = load_approved_sources()
     except ValueError as exc:
         print(f"blocked: {exc}")
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         SYNC_PATH.write_text(json.dumps({"finished_at": datetime.datetime.now().isoformat(), "results": [str(exc)]}) + "\n")
         return
+    pending_letters = tuple(l for l in LETTERS if any(not note_exists(d, l) for d in pending_dates))
+    approved = maybe_prompt_approval(tabs, values, sources, legacy, approved, pending_letters)
 
     for note_date in pending_dates:
         for letter in LETTERS:
@@ -668,7 +773,7 @@ def sync_queue(creds_path, push=True):
                 None,
             ) if rows else None
             try:
-                row_idx, groups, source = select_source(tabs[pos], rows, sources, legacy, letter)
+                row_idx, groups, source = select_source(tabs[pos], rows, sources, legacy, letter, approved=approved)
             except ValueError as exc:
                 messages.append(f"{note_date:%d.%m.%Y} {letter}: blocked: {exc}")
                 print(messages[-1])
@@ -773,6 +878,11 @@ def main():
         help="show queued dates, A/B/C completion status, and launchd agent status",
     )
     ap.add_argument(
+        "--approve",
+        action="store_true",
+        help="approve the current (or linked) spreadsheet's A/B/C tabs for a new cycle",
+    )
+    ap.add_argument(
         "--no-push",
         action="store_true",
         help="when running --queue or --run-queue, do not git commit/push created notes",
@@ -826,6 +936,15 @@ def dispatch(args):
         run_queue(args.credentials, push=not args.no_push)
         return
 
+    if args.approve:
+        if len(args.selector) > 1:
+            die("with --approve, pass at most one spreadsheet link")
+        url = args.selector[0] if args.selector else None
+        if url and "docs.google.com" not in url and not URL_ID_RE.search(url):
+            die(f"cannot interpret argument {url!r} (expected a spreadsheet link)")
+        approve_sources(args.credentials, url)
+        return
+
     letter_arg = url = override_date = None
     for tok in args.selector:
         if "docs.google.com" in tok or URL_ID_RE.search(tok):
@@ -841,8 +960,11 @@ def dispatch(args):
     tabs, values, gid = fetch_spreadsheet_tabs(creds, url)
     try:
         sources, legacy = note_sources()
+        approved = load_approved_sources()
     except ValueError as exc:
         die(str(exc))
+    check_letters = (letter_arg,) if letter_arg in LETTERS else LETTERS
+    approved = maybe_prompt_approval(tabs, values, sources, legacy, approved, check_letters)
 
     if letter_arg is not None:
         pos = find_tab_pos(tabs, letter_arg)
@@ -862,7 +984,7 @@ def dispatch(args):
             if letter not in LETTERS:
                 continue
             try:
-                li, _, _ = select_source(t, rows, sources, legacy, letter)
+                li, _, _ = select_source(t, rows, sources, legacy, letter, approved=approved)
             except ValueError as exc:
                 die(str(exc))
             if li is not None:
@@ -886,7 +1008,7 @@ def dispatch(args):
     if args.force and target is None:
         die("--force requires an explicit plan date")
     try:
-        row_idx, groups, source = select_source(tab, rows, sources, legacy, letter, target if args.force else None)
+        row_idx, groups, source = select_source(tab, rows, sources, legacy, letter, target if args.force else None, approved=approved)
     except ValueError as exc:
         die(str(exc))
     if row_idx is None:

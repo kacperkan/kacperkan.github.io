@@ -5,7 +5,7 @@ description: Import workout notes from Google Sheets or fill video links in exis
 
 # Gym notes
 
-Read `README.md` → Gym Notes before operating. Use the existing `pixi run gym-note`, `gym-queue`, `gym-status` and `gym-sync` entrypoints. Do not independently reconstruct row selection or infer letters from tab order.
+Read `README.md` → Gym Notes before operating. Use the existing `pixi run gym-note`, `gym-queue`, `gym-status`, `gym-sync` and `gym-approve` entrypoints. Do not independently reconstruct row selection or infer letters from tab order.
 
 Source identity is spreadsheet ID + tab ID + workout date, persisted in `gym_source` frontmatter. Exercise similarity is never proof that a workout was imported. Manual and queue imports select the first unimported source in sheet order. Missing/invalid/duplicate dates, metadata conflicts and unresolved history stop import rather than guessing.
 

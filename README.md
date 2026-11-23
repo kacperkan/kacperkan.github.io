@@ -71,6 +71,9 @@ pixi run gym-sync
 
 # Remove a date from the queue (e.g. if a workout day was skipped)
 pixi run gym-unqueue 10.10.2026
+
+# Approve a new training-cycle spreadsheet's A/B/C tabs
+pixi run gym-approve
 ```
 
 - **Schedule**: The macOS LaunchAgent (`~/Library/LaunchAgents/io.github.kacperkan.gym-note.plist`) runs every 30 minutes (and on wake) and logs to `~/.config/gym-note/sync.log`.
@@ -106,5 +109,5 @@ pixi run gym-note B 10.10.2026 --force
 
 Historical migration requires explicit review and approval. First list the actual workbook/tab IDs and dated rows, then propose a mapping from each existing plan-date/letter directory to exactly one source. Exercise contents can support a proposal but never establish identity automatically. Copies of workbooks, repeated results and edited dates require manual resolution. Preserve exercise text, headings, comments, links and posters; insert only approved frontmatter metadata. Do not infer letters from tab positions: supported tab titles are `A`/`B`/`C` or `Day A`/`Day B`/`Day C`.
 
-For the current cycle, 13 approved mappings were added to existing notes from plan dates `2026.09.26` through `2026.10.24`; older history remains unmigrated. Legacy notes preceding the earliest approved plan date for a tab remain historical. Legacy notes at or after that boundary block import. A workbook/tab without an approved mapping cannot silently replace a previously used source: review/migrate the relevant history before importing from it. New cycles therefore need an explicit source-mapping review, not an automatic reset. If an imported workout date changes or disappears, reconcile its existing metadata against the actual sheet before retrying; `--force` does not bypass this check.
+For the current cycle, 13 approved mappings were added to existing notes from plan dates `2026.09.26` through `2026.10.24`; older history remains unmigrated. Legacy notes preceding the earliest approved plan date for a tab remain historical. Legacy notes at or after that boundary block import. A workbook/tab without an approved mapping cannot silently replace a previously used source: review/migrate the relevant history before importing from it. New cycles therefore need an explicit source-mapping review, not an automatic reset; interactive runs prompt for confirmation when a new workbook/tab is detected, while non-interactive (`launchd`) runs block until approved with `pixi run gym-approve [url]` (saved in `~/.config/gym-note/approved-sources.json`). If an imported workout date changes or disappears, reconcile its existing metadata against the actual sheet before retrying; `--force` does not bypass this check.
 
