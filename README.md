@@ -74,6 +74,9 @@ pixi run gym-unqueue 10.10.2026
 
 # Approve a new training-cycle spreadsheet's A/B/C tabs
 pixi run gym-approve
+
+# Transcode existing non-H.264/HDR pCloud videos in place (requires `rclone config create pcloud pcloud`)
+pixi run gym-transcode
 ```
 
 - **Schedule**: The macOS LaunchAgent (`~/Library/LaunchAgents/io.github.kacperkan.gym-note.plist`) runs every 30 minutes (and on wake) and logs to `~/.config/gym-note/sync.log`.
@@ -81,7 +84,7 @@ pixi run gym-approve
 - **Readiness criteria**: A workout tab is published only when:
   1. The next un-noted row has its `Gotowe` checkbox checked. A missing column, blank cell, or unchecked checkbox blocks automatic publication.
   2. All planned exercise columns in that row have logged sets (`weights (reps)`). The `Gotowe` column is excluded from exercises.
-  3. All referenced `filedn.com` `.mp4` videos are reachable and `ffmpeg` extracts their poster frames cleanly. Missing videos are retried on the next queue check. Exercises without video links are allowed; checking `Gotowe` confirms that the report is complete.
+  3. All referenced `filedn.com` `.mp4` videos are reachable, non-H.264/HDR clips are transcoded via `ffmpeg` to H.264 8-bit SDR (`+faststart`) and overwritten in `pcloud:Public Folder/Workouts` via `rclone` (one-time setup: `rclone config create pcloud pcloud`), and `ffmpeg` extracts their poster frames cleanly. Missing or unconvertible videos are retried on the next queue check. Exercises without video links are allowed; checking `Gotowe` confirms that the report is complete.
 - **Auto-commit & cleanup**: Newly created notes under `content/gym/YYYY.MM.DD X/` are automatically committed and pushed to `main`. Once all three (`A`, `B`, `C`) exist for a date, it is automatically removed from `~/.config/gym-note/queue.json`.
 
 ### Manual / Single-Note Generation

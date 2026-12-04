@@ -12,6 +12,7 @@ gym-unqueue = { cmd = "python scripts/gym_note.py --unqueue", description = "Rem
 gym-status = { cmd = "python scripts/gym_note.py --status", description = "Show queue, workout progress, launchd status, and last sync snapshot" }
 gym-sync = { cmd = "python scripts/gym_note.py --run-queue", description = "Check the queue now; commit and push ready notes" }
 gym-approve = { cmd = "python scripts/gym_note.py --approve", description = "Approve the current (or linked) spreadsheet's A/B/C tabs for a new cycle" }
+gym-transcode = { cmd = "python scripts/gym_note.py --transcode", description = "Transcode existing non-H.264 pCloud workout videos in place" }
 test-gym-note = { cmd = "python -m unittest discover -s tests -p test_gym_note.py", description = "Run workout note import tests" }
 
 [dependencies]

@@ -18,6 +18,7 @@ Usage (arguments in any order, all optional):
     python3 scripts/gym_note.py --status
     python3 scripts/gym_note.py --run-queue
     python3 scripts/gym_note.py --unqueue 10.10.2026
+    python3 scripts/gym_note.py --transcode
 
 Spreadsheet: the pasted link if given, otherwise the newest "Workout ..."
 spreadsheet found via the Drive API (most recently modified = current cycle).
@@ -44,7 +45,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
@@ -62,6 +63,8 @@ LETTERS = ("A", "B", "C")
 ROOT = Path(__file__).resolve().parent.parent
 GYM_DIR = ROOT / "content" / "gym"
 PCLOUD_ROOT = "https://filedn.com/lz7874DJjR0p3iQYiKf4iuF/Workouts"
+PCLOUD_REMOTE = "pcloud:Public Folder/Workouts"
+HDR_TRANSFERS = {"arib-std-b67", "smpte2084"}
 
 LINK_RE = re.compile(r"@([^@\s,|]+(?:\s*[,|]\s*[^@\s,|]+)*(?:\s*[,|])*)(?:@|(?=\s|$))")
 COMMENT_RE = re.compile(r"\{([^}]*)\}")
@@ -431,7 +434,7 @@ def write_note(note_date, letter, exercises, source, force=False):
     with tempfile.TemporaryDirectory(prefix=".gym-note-", dir=GYM_DIR) as tmp:
         staging = Path(tmp)
         if not save_posters(exercises, staging):
-            raise ValueError("waiting: pCloud videos not all reachable for poster extraction")
+            raise ValueError("waiting: pCloud videos not all reachable/transcoded for poster extraction")
         text = build_note(note_date, letter, exercises)
         text = text.replace("math: true\n", "math: true\ngym_source: " + json.dumps(source) + "\n", 1)
         (staging / "index.md").write_text(text, encoding="utf-8")
@@ -534,33 +537,169 @@ def build_note(note_date, letter, exercises):
     return "\n".join(lines)
 
 
+def pcloud_remote_path(link):
+    clean = link.split("?", 1)[0]
+    if not clean.startswith(PCLOUD_ROOT + "/") or not clean.lower().endswith(".mp4"):
+        return None
+    rel = unquote(clean[len(PCLOUD_ROOT) + 1:])
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        return None
+    return f"{PCLOUD_REMOTE}/{rel}"
+
+
+def rclone_configured():
+    if shutil.which("rclone") is None:
+        return False
+    res = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=15)
+    return res.returncode == 0 and f"{PCLOUD_REMOTE.split(':', 1)[0]}:" in res.stdout.splitlines()
+
+
+def video_stream_info(src):
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt,color_transfer", "-of", "json", str(src)],
+            check=True, capture_output=True, text=True, timeout=60,
+        )
+        streams = json.loads(res.stdout).get("streams", [])
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+    if not streams:
+        return None
+    s = streams[0]
+    return ((s.get("codec_name") or "").lower(), (s.get("pix_fmt") or "").lower(), (s.get("color_transfer") or "").lower())
+
+
+def is_web_compatible(info):
+    return bool(info) and info[0] == "h264" and info[1] in ("yuv420p", "yuvj420p") and info[2] not in HDR_TRANSFERS
+
+
+def extract_poster(src, poster):
+    poster.parent.mkdir(exist_ok=True)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", "5", "-i", str(src), "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "5", "-y", str(poster)],
+            check=True, capture_output=True, timeout=60,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        poster.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def transcode_video(src, dst, color_transfer):
+    vf = "colorspace=all=bt709:iall=bt2020:fast=1,scale=out_range=tv,format=yuv420p" if color_transfer in HDR_TRANSFERS else "scale=out_range=tv,format=yuv420p"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(src),
+         "-map", "0:v:0", "-map", "0:a:0?", "-vf", vf,
+         "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-profile:v", "high",
+         "-pix_fmt", "yuv420p", "-color_range", "tv", "-color_primaries", "bt709",
+         "-color_trc", "bt709", "-colorspace", "bt709",
+         "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-y", str(dst)],
+        check=True, capture_output=True, text=True, timeout=600,
+    )
+
+
+def ensure_web_video(link, poster=None):
+    remote = pcloud_remote_path(link)
+    if remote is None:
+        return "skipped"
+    rel = remote[len(PCLOUD_REMOTE) + 1:]
+    info = video_stream_info(link)
+    if info is None:
+        print(f"warning: {rel}: video unreachable", file=sys.stderr)
+        return "failed"
+    if is_web_compatible(info):
+        if poster is not None and not poster.exists() and not extract_poster(link, poster):
+            print(f"warning: could not create poster for {rel}", file=sys.stderr)
+            return "failed"
+        return "skipped"
+    if not rclone_configured():
+        print("warning: rclone remote 'pcloud:' not configured (run: rclone config create pcloud pcloud)", file=sys.stderr)
+        return "failed"
+    with tempfile.TemporaryDirectory(prefix="gym-transcode-") as tmp:
+        tmp_in = Path(tmp) / "in.mp4"
+        tmp_out = Path(tmp) / "out.mp4"
+        try:
+            subprocess.run(["rclone", "copyto", remote, str(tmp_in)], check=True, capture_output=True, text=True, timeout=300)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            print(f"warning: {rel}: rclone download failed: {exc}", file=sys.stderr)
+            return "failed"
+        local_info = video_stream_info(tmp_in)
+        if is_web_compatible(local_info):
+            if poster is not None and not poster.exists() and not extract_poster(tmp_in, poster):
+                print(f"warning: could not create poster for {rel}", file=sys.stderr)
+                return "failed"
+            return "skipped"
+        try:
+            transcode_video(tmp_in, tmp_out, local_info[2] if local_info else info[2])
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            print(f"warning: {rel}: transcode failed: {exc}", file=sys.stderr)
+            return "failed"
+        if not is_web_compatible(video_stream_info(tmp_out)):
+            print(f"warning: {rel}: transcoded output failed verification", file=sys.stderr)
+            return "failed"
+        try:
+            subprocess.run(["rclone", "copyto", str(tmp_out), remote], check=True, capture_output=True, text=True, timeout=300)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            print(f"warning: {rel}: rclone upload failed: {exc}", file=sys.stderr)
+            return "failed"
+        print(f"transcoded {rel}: {tmp_in.stat().st_size / 1_048_576:.1f} MB -> {tmp_out.stat().st_size / 1_048_576:.1f} MB")
+        if poster is not None and not poster.exists() and not extract_poster(tmp_out, poster):
+            print(f"warning: could not create poster for {rel}", file=sys.stderr)
+            return "failed"
+        return "transcoded"
+
+
 def save_posters(exercises, note_dir):
-    """Extract poster frames for all filedn.com .mp4 links. Returns True if all succeeded."""
+    """Ensure filedn.com .mp4 clips are web-compatible H.264 and extract poster frames."""
     poster_dir = note_dir / "posters"
     all_ok = True
     for _, _, _, links in exercises:
         for link in re.split(r"[,|]", links):
             link = link.strip()
-            if not link.startswith("https://filedn.com/") or not link.lower().split("?", 1)[0].endswith(".mp4"):
+            clean = link.split("?", 1)[0]
+            if not link.startswith("https://filedn.com/") or not clean.lower().endswith(".mp4"):
                 continue
-            filename = link.split("?", 1)[0].rsplit("/", 1)[-1]
+            filename = clean.rsplit("/", 1)[-1]
             poster = poster_dir / f"{filename[:-4]}.jpg"
-            if poster.exists():
-                continue
-            poster_dir.mkdir(exist_ok=True)
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", "5", "-i", link,
-                     "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "5", "-y", str(poster)],
-                    check=True,
-                    capture_output=True,
-                    timeout=60,
-                )
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                poster.unlink(missing_ok=True)
-                all_ok = False
-                print(f"warning: could not create poster for {filename}", file=sys.stderr)
+            if pcloud_remote_path(link):
+                if ensure_web_video(link, poster=poster) == "failed":
+                    all_ok = False
+            elif not poster.exists():
+                if not extract_poster(link, poster):
+                    print(f"warning: could not create poster for {filename}", file=sys.stderr)
+                    all_ok = False
     return all_ok
+
+
+def collect_pcloud_links():
+    links = []
+    seen = set()
+    for path in sorted(GYM_DIR.glob("*/index.md"), reverse=True):
+        text = path.read_text(encoding="utf-8")
+        for block in re.findall(r'link_data="([^"]*)"', text):
+            for raw in re.split(r"[,|]", block):
+                link = raw.strip()
+                if link and link not in seen and pcloud_remote_path(link):
+                    seen.add(link)
+                    links.append(link)
+    return links
+
+
+def transcode_existing():
+    if not rclone_configured():
+        die("rclone remote 'pcloud:' not configured — run: rclone config create pcloud pcloud")
+    links = collect_pcloud_links()
+    counts = {"transcoded": 0, "skipped": 0, "failed": 0}
+    for i, link in enumerate(links, 1):
+        remote = pcloud_remote_path(link)
+        rel = remote[len(PCLOUD_REMOTE) + 1:]
+        status = ensure_web_video(link)
+        counts[status] += 1
+        print(f"[{i}/{len(links)}] {rel}: {status}")
+    print(f"done: {counts['transcoded']} transcoded, {counts['skipped']} skipped, {counts['failed']} failed")
+    if counts["failed"]:
+        sys.exit(1)
 
 
 def note_dir_for(note_date, letter):
@@ -883,6 +1022,11 @@ def main():
         help="approve the current (or linked) spreadsheet's A/B/C tabs for a new cycle",
     )
     ap.add_argument(
+        "--transcode",
+        action="store_true",
+        help="transcode existing non-H.264 pCloud workout videos to H.264 SDR in place",
+    )
+    ap.add_argument(
         "--no-push",
         action="store_true",
         help="when running --queue or --run-queue, do not git commit/push created notes",
@@ -907,6 +1051,10 @@ def main():
 
 
 def dispatch(args):
+    if args.transcode:
+        transcode_existing()
+        return
+
     if args.unqueue:
         to_remove = [parse_date_str(t) for t in args.selector]
         if not to_remove or any(d is None for d in to_remove):

@@ -3,7 +3,7 @@
 ## project overview
 personal Hugo Academic CV site (`kacperkan.github.io`) and workout-note automation
 - `content/`, `config/`, `layouts/`, `assets/`, `static/`: Hugo Blox site sources and overrides
-- `scripts/gym_note.py`: Google Sheets workout-note importer and `launchd` queue publisher (`content/gym/`, `.claude/skills/gym-note/SKILL.md`, `README.md` → Gym Notes)
+- `scripts/gym_note.py`: Google Sheets workout-note importer, `ffmpeg`/`rclone` pCloud H.264 video transcoder, and `launchd` queue publisher (`content/gym/`, `.claude/skills/gym-note/SKILL.md`, `README.md` → Gym Notes)
 
 ## rules
 - never commit changes unless the user explicitly asks
