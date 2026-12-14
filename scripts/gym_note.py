@@ -18,7 +18,7 @@ Usage (arguments in any order, all optional):
     python3 scripts/gym_note.py --status
     python3 scripts/gym_note.py --run-queue
     python3 scripts/gym_note.py --unqueue 10.10.2026
-    python3 scripts/gym_note.py --transcode
+    python3 scripts/gym_note.py --transcode [04.12.2026]
 
 Spreadsheet: the pasted link if given, otherwise the newest "Workout ..."
 spreadsheet found via the Drive API (most recently modified = current cycle).
@@ -65,6 +65,7 @@ GYM_DIR = ROOT / "content" / "gym"
 PCLOUD_ROOT = "https://filedn.com/lz7874DJjR0p3iQYiKf4iuF/Workouts"
 PCLOUD_REMOTE = "pcloud:Public Folder/Workouts"
 HDR_TRANSFERS = {"arib-std-b67", "smpte2084"}
+MAX_WEB_BITRATE = 10_000_000
 
 LINK_RE = re.compile(r"@([^@\s,|]+(?:\s*[,|]\s*[^@\s,|]+)*(?:\s*[,|])*)(?:@|(?=\s|$))")
 COMMENT_RE = re.compile(r"\{([^}]*)\}")
@@ -555,22 +556,27 @@ def rclone_configured():
 
 
 def video_stream_info(src):
+    is_http = str(src).startswith("https://")
+    cmd = ["ffprobe", "-v", "error"]
+    if is_http:
+        cmd += ["-rw_timeout", "8000000"]
+    cmd += ["-select_streams", "v:0", "-show_entries", "format=bit_rate:stream=codec_name,pix_fmt,color_transfer,bit_rate", "-of", "json", str(src)]
     try:
-        res = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt,color_transfer", "-of", "json", str(src)],
-            check=True, capture_output=True, text=True, timeout=60,
-        )
-        streams = json.loads(res.stdout).get("streams", [])
+        res = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=12 if is_http else 60)
+        data = json.loads(res.stdout)
+        streams = data.get("streams", [])
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError):
         return None
     if not streams:
         return None
     s = streams[0]
-    return ((s.get("codec_name") or "").lower(), (s.get("pix_fmt") or "").lower(), (s.get("color_transfer") or "").lower())
+    raw_br = s.get("bit_rate") or data.get("format", {}).get("bit_rate") or 0
+    bit_rate = int(raw_br) if str(raw_br).isdigit() else 0
+    return ((s.get("codec_name") or "").lower(), (s.get("pix_fmt") or "").lower(), (s.get("color_transfer") or "").lower(), bit_rate)
 
 
 def is_web_compatible(info):
-    return bool(info) and info[0] == "h264" and info[1] in ("yuv420p", "yuvj420p") and info[2] not in HDR_TRANSFERS
+    return bool(info) and info[0] == "h264" and info[1] in ("yuv420p", "yuvj420p") and info[2] not in HDR_TRANSFERS and (info[3] == 0 or info[3] <= MAX_WEB_BITRATE)
 
 
 def extract_poster(src, poster):
@@ -591,7 +597,7 @@ def transcode_video(src, dst, color_transfer):
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(src),
          "-map", "0:v:0", "-map", "0:a:0?", "-vf", vf,
-         "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-profile:v", "high",
+         "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "8M", "-bufsize", "16M", "-profile:v", "high",
          "-pix_fmt", "yuv420p", "-color_range", "tv", "-color_primaries", "bt709",
          "-color_trc", "bt709", "-colorspace", "bt709",
          "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-y", str(dst)],
@@ -599,22 +605,20 @@ def transcode_video(src, dst, color_transfer):
     )
 
 
-def ensure_web_video(link, poster=None):
+def ensure_web_video(link, poster=None, use_http=True):
     remote = pcloud_remote_path(link)
     if remote is None:
         return "skipped"
     rel = remote[len(PCLOUD_REMOTE) + 1:]
-    info = video_stream_info(link)
-    if info is None:
-        print(f"warning: {rel}: video unreachable", file=sys.stderr)
-        return "failed"
-    if is_web_compatible(info):
+    info = video_stream_info(link) if use_http else None
+    if info is not None and is_web_compatible(info):
         if poster is not None and not poster.exists() and not extract_poster(link, poster):
             print(f"warning: could not create poster for {rel}", file=sys.stderr)
             return "failed"
         return "skipped"
     if not rclone_configured():
-        print("warning: rclone remote 'pcloud:' not configured (run: rclone config create pcloud pcloud)", file=sys.stderr)
+        msg = f"warning: {rel}: video unreachable" if info is None else "warning: rclone remote 'pcloud:' not configured (run: rclone config create pcloud pcloud)"
+        print(msg, file=sys.stderr)
         return "failed"
     with tempfile.TemporaryDirectory(prefix="gym-transcode-") as tmp:
         tmp_in = Path(tmp) / "in.mp4"
@@ -625,13 +629,16 @@ def ensure_web_video(link, poster=None):
             print(f"warning: {rel}: rclone download failed: {exc}", file=sys.stderr)
             return "failed"
         local_info = video_stream_info(tmp_in)
+        if local_info is None:
+            print(f"warning: {rel}: invalid video stream", file=sys.stderr)
+            return "failed"
         if is_web_compatible(local_info):
             if poster is not None and not poster.exists() and not extract_poster(tmp_in, poster):
                 print(f"warning: could not create poster for {rel}", file=sys.stderr)
                 return "failed"
             return "skipped"
         try:
-            transcode_video(tmp_in, tmp_out, local_info[2] if local_info else info[2])
+            transcode_video(tmp_in, tmp_out, local_info[2])
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             print(f"warning: {rel}: transcode failed: {exc}", file=sys.stderr)
             return "failed"
@@ -686,15 +693,23 @@ def collect_pcloud_links():
     return links
 
 
-def transcode_existing():
+def transcode_existing(selectors=()):
     if not rclone_configured():
         die("rclone remote 'pcloud:' not configured — run: rclone config create pcloud pcloud")
     links = collect_pcloud_links()
+    if selectors:
+        prefixes = tuple(s.strip("/") + "/" for s in selectors)
+        links = [u for u in links if pcloud_remote_path(u)[len(PCLOUD_REMOTE) + 1:].startswith(prefixes)]
+        if not links:
+            die(f"no pCloud videos matching: {', '.join(selectors)}")
+    use_http = bool(links) and video_stream_info(links[0]) is not None
+    if links and not use_http:
+        print("note: filedn.com unreachable, probing via rclone", file=sys.stderr)
     counts = {"transcoded": 0, "skipped": 0, "failed": 0}
     for i, link in enumerate(links, 1):
         remote = pcloud_remote_path(link)
         rel = remote[len(PCLOUD_REMOTE) + 1:]
-        status = ensure_web_video(link)
+        status = ensure_web_video(link, use_http=use_http)
         counts[status] += 1
         print(f"[{i}/{len(links)}] {rel}: {status}")
     print(f"done: {counts['transcoded']} transcoded, {counts['skipped']} skipped, {counts['failed']} failed")
@@ -1024,7 +1039,7 @@ def main():
     ap.add_argument(
         "--transcode",
         action="store_true",
-        help="transcode existing non-H.264 pCloud workout videos to H.264 SDR in place",
+        help="transcode/compress existing non-H.264 or >10 Mbps pCloud workout videos in place",
     )
     ap.add_argument(
         "--no-push",
@@ -1052,7 +1067,7 @@ def main():
 
 def dispatch(args):
     if args.transcode:
-        transcode_existing()
+        transcode_existing(args.selector)
         return
 
     if args.unqueue:
