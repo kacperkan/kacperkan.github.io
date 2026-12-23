@@ -7,7 +7,7 @@ version = "0.1.0"
 
 [tasks]
 gym-note = { cmd = "python scripts/gym_note.py", description = "Import a workout note manually" }
-gym-queue = { cmd = "python scripts/gym_note.py --queue", description = "Queue plan dates (DD.MM.YYYY), enable launchd, and publish ready notes immediately" }
+gym-queue = { cmd = "python scripts/gym_note.py --queue", description = "Queue plan dates (DD.MM.YYYY), re-authenticate OAuth, enable launchd, and publish ready notes immediately" }
 gym-unqueue = { cmd = "python scripts/gym_note.py --unqueue", description = "Remove plan dates (DD.MM.YYYY) from the queue" }
 gym-status = { cmd = "python scripts/gym_note.py --status", description = "Show queue, workout progress, launchd status, and last sync snapshot" }
 gym-sync = { cmd = "python scripts/gym_note.py --run-queue", description = "Check the queue now; commit and push ready notes" }

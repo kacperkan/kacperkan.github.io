@@ -60,7 +60,7 @@ Workout notes in `content/gym/` are generated from the current Google Sheets wor
 Queue a training week's plan date (`DD.MM.YYYY`) to automatically pull and publish `A`, `B`, and `C` notes as you finish them during the week:
 
 ```bash
-# Queue a week date (installs/activates the macOS launchd agent and checks immediately)
+# Queue a week date (re-authenticates Google OAuth, activates launchd, and checks immediately)
 pixi run gym-queue 10.10.2026
 
 # Check queue status, A/B/C progress, launchd state, and last sync snapshot

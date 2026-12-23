@@ -450,7 +450,7 @@ def write_note(note_date, letter, exercises, source, force=False):
     return destination
 
 
-def get_credentials(creds_path):
+def get_credentials(creds_path, force_reauth=False):
     from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
@@ -458,7 +458,7 @@ def get_credentials(creds_path):
 
     token_path = CONFIG_DIR / "token.json"
     creds = None
-    if token_path.exists():
+    if not force_reauth and token_path.exists():
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
         if not set(SCOPES).issubset(set(creds.scopes or [])):
             creds = None  # scope set changed — force a fresh consent
@@ -478,7 +478,7 @@ def get_credentials(creds_path):
             if not sys.stdin.isatty():
                 die("OAuth token missing or expired; run interactively (e.g. pixi run gym-sync) to re-authenticate")
             flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), SCOPES)
-            creds = flow.run_local_server(port=0, timeout_seconds=120)
+            creds = flow.run_local_server(port=0, timeout_seconds=120, prompt="consent")
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         token_path.write_text(creds.to_json(), encoding="utf-8")
     return creds
@@ -605,6 +605,11 @@ def transcode_video(src, dst, color_transfer):
     )
 
 
+def subprocess_err(exc):
+    stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+    return stderr.strip() or str(exc)
+
+
 def ensure_web_video(link, poster=None, use_http=True):
     remote = pcloud_remote_path(link)
     if remote is None:
@@ -624,9 +629,9 @@ def ensure_web_video(link, poster=None, use_http=True):
         tmp_in = Path(tmp) / "in.mp4"
         tmp_out = Path(tmp) / "out.mp4"
         try:
-            subprocess.run(["rclone", "copyto", remote, str(tmp_in)], check=True, capture_output=True, text=True, timeout=300)
+            subprocess.run(["rclone", "copyto", "--retries", "5", "--retries-sleep", "5s", remote, str(tmp_in)], check=True, capture_output=True, text=True, timeout=600)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            print(f"warning: {rel}: rclone download failed: {exc}", file=sys.stderr)
+            print(f"warning: {rel}: rclone download failed: {subprocess_err(exc)}", file=sys.stderr)
             return "failed"
         local_info = video_stream_info(tmp_in)
         if local_info is None:
@@ -640,15 +645,15 @@ def ensure_web_video(link, poster=None, use_http=True):
         try:
             transcode_video(tmp_in, tmp_out, local_info[2])
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            print(f"warning: {rel}: transcode failed: {exc}", file=sys.stderr)
+            print(f"warning: {rel}: transcode failed: {subprocess_err(exc)}", file=sys.stderr)
             return "failed"
         if not is_web_compatible(video_stream_info(tmp_out)):
             print(f"warning: {rel}: transcoded output failed verification", file=sys.stderr)
             return "failed"
         try:
-            subprocess.run(["rclone", "copyto", str(tmp_out), remote], check=True, capture_output=True, text=True, timeout=300)
+            subprocess.run(["rclone", "copyto", "--retries", "5", "--retries-sleep", "5s", str(tmp_out), remote], check=True, capture_output=True, text=True, timeout=600)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            print(f"warning: {rel}: rclone upload failed: {exc}", file=sys.stderr)
+            print(f"warning: {rel}: rclone upload failed: {subprocess_err(exc)}", file=sys.stderr)
             return "failed"
         print(f"transcoded {rel}: {tmp_in.stat().st_size / 1_048_576:.1f} MB -> {tmp_out.stat().st_size / 1_048_576:.1f} MB")
         if poster is not None and not poster.exists() and not extract_poster(tmp_out, poster):
@@ -1014,7 +1019,7 @@ def main():
     ap.add_argument(
         "--queue",
         action="store_true",
-        help="queue the given DD.MM.YYYY date(s) to auto-publish A, B, C as they become ready",
+        help="queue the given DD.MM.YYYY date(s), re-authenticate Google OAuth, and auto-publish A, B, C as they become ready",
     )
     ap.add_argument(
         "--unqueue",
@@ -1092,6 +1097,10 @@ def dispatch(args):
                 print(f"queued {d:%d.%m.%Y}")
         save_queue(current)
         ensure_launchd_agent()
+        if sys.stdin.isatty():
+            get_credentials(args.credentials, force_reauth=True)
+        else:
+            print("warning: non-interactive stdin; skipping OAuth re-authentication", file=sys.stderr)
         run_queue(args.credentials, push=not args.no_push)
         return
 
