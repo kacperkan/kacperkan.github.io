@@ -2,7 +2,7 @@
 title: 19.12.2026 – B
 date: 2026-12-23
 math: true
-gym_source: {"spreadsheet_id": "1q5a9b-Q6ppcJ8I09J3UIM-dbUrXvKf2iCBSm3gbY_q8", "sheet_id": 239520949, "workout_date": "2037-12-23"}
+gym_source: {"spreadsheet_id": "1q5a9b-Q6ppcJ8I09J3UIM-dbUrXvKf2iCBSm3gbY_q8", "sheet_id": 239520949, "workout_date": "2026-12-23"}
 tags:
     - Gym
 ---
